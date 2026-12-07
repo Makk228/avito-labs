@@ -219,3 +219,59 @@ SQL-выборку, сортировку, монотонность watermark и 
 ![Метрики пула под нагрузкой](artifacts/lab3/pool-load.jpg)
 
 Предыдущие отчёты ЛР2 сохранены в artifacts/VERIFICATION.md и artifacts/RECHECK.md.
+
+## Лабораторная 4: gRPC и Kafka
+
+Ветка `homework/04` продолжает `homework/03`. HTTP и gRPC вызывают одинаковые usecase.
+`make generate` генерирует HTTP-контракт, protobuf и моки. Для protobuf нужен `protoc`, Go-плагины закреплены в `go.mod`.
+
+Запуск: `tripgoctl environment start`, `tripgoctl connect`, `make migrate`, `make run`.
+`GRPC_ADDR` по умолчанию `:9091`. Включены health и reflection:
+
+```sh
+grpcurl -plaintext localhost:9091 list
+grpcurl -plaintext -d '{"trip_id":"UUID"}' localhost:9091 tripgo.trip.v1.TripService/GetTrip
+```
+
+Методы: `CreateTrip`, `GetTrip`, `FinishTrip`, `AddPosition`, `ListPositions`.
+Ошибка валидации → `InvalidArgument`, отсутствующая поездка → `NotFound`,
+завершённая → `FailedPrecondition`, занятый водитель → `AlreadyExists`,
+внутренняя ошибка → `Internal` без раскрытия подробностей.
+
+При заполненном `PUSH_GRPC_ADDR` выбирается gRPC-гейтвей с переиспользуемым
+соединением и `PUSH_REQUEST_TIMEOUT`. Иначе используется HTTP-гейтвей.
+
+При заполненном `BROKER_BROKERS` (адреса через запятую) включается Kafka:
+
+| Топик | Ключ | Назначение |
+|---|---|---|
+| `trip.events.v1` | `trip_id` | JSON `trip.completed` |
+| `trip.commands.v1` | `driver_id` | JSON `CreateTripCommand` |
+| `trip.commands.v1.dlq` | исходный ключ | исходное сообщение с причиной ошибки |
+
+Событие содержит UUID `event_id`, идентичный в теле и заголовке; заголовки
+`event_type`, `event_id`, `content-type`. Публикация выполняется после завершения
+транзакции поездки. При недоступности брокера завершённая поездка сохраняется,
+клиент получает успешный ответ, ошибка публикации логируется и учитывается в метрике.
+Между commit БД и подтверждением публикации возможна потеря события; транзакционного
+outbox в этой схеме нет.
+
+Группа `trip-service`: автокоммит отключён, до четырёх партиций обрабатываются
+параллельно, внутри партиции порядок сохраняется. Inbox `processed_commands`
+обновляется в одной транзакции с созданием поездки. Транзакционная advisory-блокировка
+по ID команды сериализует конкурирующие повторы; уже обработанная команда
+возвращает `duplicate`. Повтор не создаёт новую поездку.
+
+Ошибка обработки → подтверждённая запись DLQ → commit исходного offset.
+Если запись DLQ или commit не удались, consumer возвращает ошибку, процесс
+завершается через общий shutdown и сообщение доступно при следующем запуске.
+DLQ сохраняет key/value/headers, добавляя `dlq.reason`, `dlq.error`,
+`dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset`, `dlq.occurred_at`.
+Перезапуск между обработкой и commit может повторно доставить команду;
+между записью DLQ и commit может появиться дубль DLQ.
+
+При остановке gRPC использует `GracefulStop` с ограничением общим shutdown timeout;
+consumer прекращает брать новые сообщения и завершает текущее в пределах таймаута.
+Метрики публикации и обработки: `tripgo.events.published{result}`,
+`tripgo.commands.consumed{result}`. gRPC использует OTel stats handler для метрик
+и трейсов, interceptor для recover и структурированного логирования.

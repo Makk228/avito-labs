@@ -15,6 +15,12 @@ import (
 )
 
 type Config struct {
+	GRPCAddr        string        `env:"GRPC_ADDR" envDefault:":9091"`
+	Brokers         string        `env:"BROKER_BROKERS"`
+	EventsTopic     string        `env:"TRIP_EVENTS_TOPIC" envDefault:"trip.events.v1"`
+	CommandsTopic   string        `env:"TRIP_COMMANDS_TOPIC" envDefault:"trip.commands.v1"`
+	DLQTopic        string        `env:"TRIP_COMMANDS_DLQ_TOPIC" envDefault:"trip.commands.v1.dlq"`
+	ConsumerGroup   string        `env:"CONSUMER_GROUP" envDefault:"trip-service"`
 	LogLevel        slog.Level    `env:"LOG_LEVEL,required,notEmpty" validate:"oneof=-4 0 4 8"`
 	ShutdownTimeout time.Duration `env:"SHUTDOWN_TIMEOUT,required,notEmpty" validate:"gt=0"`
 	HTTP            HTTP
@@ -33,6 +39,7 @@ type Positions struct {
 }
 
 type Push struct {
+	GRPCAddr       string        `env:"PUSH_GRPC_ADDR"`
 	URL            string        `env:"PUSH_HTTP_URL,required,notEmpty" validate:"http_url"`
 	RequestTimeout time.Duration `env:"PUSH_REQUEST_TIMEOUT" envDefault:"1s" validate:"gt=0"`
 }

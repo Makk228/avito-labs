@@ -30,6 +30,8 @@ DOCKER_RUN = docker run --rm --add-host=host.docker.internal:host-gateway \
 	docker-build docker-migrate docker-run compose-up compose-down
 
 generate:
+	mkdir -p internal/generated
+	protoc --plugin=protoc-gen-go="$$(go tool -n protoc-gen-go)" --plugin=protoc-gen-go-grpc="$$(go tool -n protoc-gen-go-grpc)" --go_out=internal/generated --go_opt=paths=source_relative --go_opt=Mpush/v1/push.proto=github.com/Makk228/avito-labs/internal/generated/push/v1 --go-grpc_out=internal/generated --go-grpc_opt=paths=source_relative --go-grpc_opt=Mpush/v1/push.proto=github.com/Makk228/avito-labs/internal/generated/push/v1 -I contracts/proto contracts/proto/trip/v1/trip_service.proto contracts/proto/push/v1/push.proto
 	go tool oapi-codegen -config $(OAPI_CONFIG) $(OPENAPI_SPEC)
 	go generate ./internal/...
 

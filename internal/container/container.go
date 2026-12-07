@@ -5,10 +5,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	pb "github.com/Makk228/avito-labs/internal/generated/trip/v1"
+	tripgrpc "github.com/Makk228/avito-labs/internal/grpc/trip"
+	broker "github.com/Makk228/avito-labs/internal/infra/kafka"
+	"github.com/Makk228/avito-labs/internal/model"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/reflection"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -46,7 +56,12 @@ type Container struct {
 	server    *http.Server
 	cleanup   *keycleanup.Worker
 	positions *positions.Worker
-	push      *push.Gateway
+	push      interface {
+		RequestPosition(context.Context, model.StaleTrip) error
+		Close()
+	}
+	grpcServer *grpc.Server
+	broker     *broker.Broker
 }
 
 func New(ctx context.Context, cfg config.Config) (*Container, error) {
@@ -103,10 +118,14 @@ func (c *Container) build(ctx context.Context) error {
 		return err
 	}
 
-	c.push, err = push.New(push.Dependencies{IDs: runtime, Traces: c.telemetry.Traces}, push.Config{
-		URL:     c.cfg.Push.URL,
-		Timeout: c.cfg.Push.RequestTimeout,
-	})
+	if c.cfg.Push.GRPCAddr != "" {
+		c.push, err = push.NewGRPC(c.cfg.Push.GRPCAddr, c.cfg.Push.RequestTimeout)
+	} else {
+		c.push, err = push.New(push.Dependencies{IDs: runtime, Traces: c.telemetry.Traces}, push.Config{
+			URL:     c.cfg.Push.URL,
+			Timeout: c.cfg.Push.RequestTimeout,
+		})
+	}
 	if err != nil {
 		return err
 	}
@@ -154,6 +173,21 @@ func (c *Container) build(ctx context.Context) error {
 		Logger:       c.log,
 		Metrics:      counters,
 	})
+	var finisher tripgrpc.Finisher = finishUC
+	if c.cfg.Brokers != "" {
+		c.broker, err = broker.New(strings.Split(c.cfg.Brokers, ","), c.cfg.ConsumerGroup, c.cfg.EventsTopic, c.cfg.CommandsTopic, c.cfg.DLQTopic, c.log, meter)
+		if err != nil {
+			return err
+		}
+		c.broker.Pool = c.pool
+		c.broker.Tx = tx
+		c.broker.Create = createUC
+		finisher = &broker.Finisher{Base: finishUC, Broker: c.broker}
+	}
+	c.grpcServer = grpc.NewServer(grpc.UnaryInterceptor(tripgrpc.Interceptor(c.log)), grpc.StatsHandler(otelgrpc.NewServerHandler(otelgrpc.WithTracerProvider(c.telemetry.Traces), otelgrpc.WithMeterProvider(c.telemetry.Meters))))
+	pb.RegisterTripServiceServer(c.grpcServer, &tripgrpc.Server{Create: createUC, Get: getUC, Finish: finisher, Save: saveUC, List: listUC})
+	healthpb.RegisterHealthServer(c.grpcServer, health.NewServer())
+	reflection.Register(c.grpcServer)
 	mw, err := middleware.New(c.log, c.telemetry.Traces, meter)
 	if err != nil {
 		return err
@@ -162,7 +196,7 @@ func (c *Container) build(ctx context.Context) error {
 	handler := transport.NewHandler(transport.Dependencies{
 		Create:        createhandler.New(createUC),
 		Get:           gethandler.New(getUC),
-		Finish:        finishhandler.New(finishUC),
+		Finish:        finishhandler.New(finisher),
 		SavePosition:  savehandler.New(saveUC),
 		ListPositions: listhandler.New(listUC),
 		Database:      c.pool,
@@ -190,7 +224,25 @@ func (c *Container) Run(ctx context.Context) error {
 	var background sync.WaitGroup
 	background.Go(func() { c.cleanup.Run(bgCtx) })
 	background.Go(func() { c.positions.Run(bgCtx) })
-	serveErr := make(chan error, 1)
+	serveErr := make(chan error, 3)
+	grpcAddr := c.cfg.GRPCAddr
+	if grpcAddr == "" {
+		grpcAddr = "127.0.0.1:0"
+	}
+	grpcListener, e := net.Listen("tcp", grpcAddr)
+	if e != nil {
+		stop()
+		_ = listener.Close()
+		return e
+	}
+	go func() { serveErr <- c.grpcServer.Serve(grpcListener) }()
+	if c.broker != nil {
+		background.Go(func() {
+			if e := c.broker.Run(bgCtx); e != nil {
+				serveErr <- e
+			}
+		})
+	}
 	go func() { serveErr <- c.server.Serve(listener) }()
 	c.log.InfoContext(ctx, "http server started", slog.String("addr", listener.Addr().String()))
 	var runErr error
@@ -208,6 +260,13 @@ func (c *Container) Run(ctx context.Context) error {
 		runErr = errors.Join(runErr, err, c.server.Close())
 	}
 
+	grpcDone := make(chan struct{})
+	go func() { c.grpcServer.GracefulStop(); close(grpcDone) }()
+	select {
+	case <-grpcDone:
+	case <-shutdownCtx.Done():
+		c.grpcServer.Stop()
+	}
 	stop()
 	if err := c.positions.Wait(shutdownCtx); err != nil {
 		c.log.ErrorContext(shutdownCtx, "position workers exceeded shutdown budget", slog.Any("error", err))
@@ -226,6 +285,9 @@ func (c *Container) Run(ctx context.Context) error {
 
 func (c *Container) Close(ctx context.Context) error {
 	var closeErr error
+	if c.broker != nil {
+		c.broker.Client.Close()
+	}
 	if c.push != nil {
 		c.push.Close()
 	}
