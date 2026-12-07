@@ -5,15 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	pb "github.com/Makk228/avito-labs/internal/generated/trip/v1"
-	tripgrpc "github.com/Makk228/avito-labs/internal/grpc/trip"
-	broker "github.com/Makk228/avito-labs/internal/infra/kafka"
-	"github.com/Makk228/avito-labs/internal/model"
-	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/health"
-	healthpb "google.golang.org/grpc/health/grpc_health_v1"
-	"google.golang.org/grpc/reflection"
 	"log/slog"
 	"net"
 	"net/http"
@@ -22,9 +13,17 @@ import (
 	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/reflection"
 
 	"github.com/Makk228/avito-labs/internal/config"
+	"github.com/Makk228/avito-labs/internal/consumer/tripcommands"
 	"github.com/Makk228/avito-labs/internal/gateway/push"
+	pb "github.com/Makk228/avito-labs/internal/generated/trip/v1"
+	tripgrpc "github.com/Makk228/avito-labs/internal/grpc/trip"
 	transport "github.com/Makk228/avito-labs/internal/http"
 	"github.com/Makk228/avito-labs/internal/http/middleware"
 	listhandler "github.com/Makk228/avito-labs/internal/http/position/list"
@@ -32,15 +31,19 @@ import (
 	createhandler "github.com/Makk228/avito-labs/internal/http/trip/create"
 	finishhandler "github.com/Makk228/avito-labs/internal/http/trip/finish"
 	gethandler "github.com/Makk228/avito-labs/internal/http/trip/get"
+	broker "github.com/Makk228/avito-labs/internal/infra/kafka"
 	"github.com/Makk228/avito-labs/internal/infra/postgres"
 	"github.com/Makk228/avito-labs/internal/infra/postgres/transaction"
 	"github.com/Makk228/avito-labs/internal/infra/system"
 	"github.com/Makk228/avito-labs/internal/infra/telemetry"
+	"github.com/Makk228/avito-labs/internal/model"
+	"github.com/Makk228/avito-labs/internal/repository/commands"
 	"github.com/Makk228/avito-labs/internal/repository/idempotency"
 	positionrepo "github.com/Makk228/avito-labs/internal/repository/position"
 	triprepo "github.com/Makk228/avito-labs/internal/repository/trip"
 	"github.com/Makk228/avito-labs/internal/usecase/position/list"
 	"github.com/Makk228/avito-labs/internal/usecase/position/save"
+	"github.com/Makk228/avito-labs/internal/usecase/trip/command"
 	"github.com/Makk228/avito-labs/internal/usecase/trip/create"
 	"github.com/Makk228/avito-labs/internal/usecase/trip/finish"
 	"github.com/Makk228/avito-labs/internal/usecase/trip/get"
@@ -49,6 +52,7 @@ import (
 )
 
 type Container struct {
+	consumer  *tripcommands.Consumer
 	cfg       config.Config
 	log       *slog.Logger
 	pool      *pgxpool.Pool
@@ -119,7 +123,7 @@ func (c *Container) build(ctx context.Context) error {
 	}
 
 	if c.cfg.Push.GRPCAddr != "" {
-		c.push, err = push.NewGRPC(c.cfg.Push.GRPCAddr, c.cfg.Push.RequestTimeout)
+		c.push, err = push.NewGRPC(c.cfg.Push.GRPCAddr, c.cfg.Push.RequestTimeout, c.log, c.telemetry.Traces, c.telemetry.Meters)
 	} else {
 		c.push, err = push.New(push.Dependencies{IDs: runtime, Traces: c.telemetry.Traces}, push.Config{
 			URL:     c.cfg.Push.URL,
@@ -175,16 +179,22 @@ func (c *Container) build(ctx context.Context) error {
 	})
 	var finisher tripgrpc.Finisher = finishUC
 	if c.cfg.Brokers != "" {
-		c.broker, err = broker.New(strings.Split(c.cfg.Brokers, ","), c.cfg.ConsumerGroup, c.cfg.EventsTopic, c.cfg.CommandsTopic, c.cfg.DLQTopic, c.log, meter)
+		c.broker, err = broker.New(strings.Split(c.cfg.Brokers, ","), c.cfg.ConsumerGroup, c.cfg.EventsTopic, c.cfg.CommandsTopic, c.log, meter)
 		if err != nil {
 			return err
 		}
-		c.broker.Pool = c.pool
-		c.broker.Tx = tx
-		c.broker.Create = createUC
+		c.consumer, err = tripcommands.New(c.broker.Client, &command.Usecase{Transactions: tx, Inbox: &commands.Inbox{Pool: c.pool}, Create: createUC}, c.cfg.DLQTopic, c.log, c.broker.Publish, meter)
+		if err != nil {
+			return err
+		}
+		c.consumer.DrainTimeout = c.cfg.ShutdownTimeout
 		finisher = &broker.Finisher{Base: finishUC, Broker: c.broker}
 	}
-	c.grpcServer = grpc.NewServer(grpc.UnaryInterceptor(tripgrpc.Interceptor(c.log)), grpc.StatsHandler(otelgrpc.NewServerHandler(otelgrpc.WithTracerProvider(c.telemetry.Traces), otelgrpc.WithMeterProvider(c.telemetry.Meters))))
+	interceptor, err := tripgrpc.Interceptor(c.log, meter)
+	if err != nil {
+		return err
+	}
+	c.grpcServer = grpc.NewServer(grpc.UnaryInterceptor(interceptor), grpc.StatsHandler(otelgrpc.NewServerHandler(otelgrpc.WithTracerProvider(c.telemetry.Traces), otelgrpc.WithMeterProvider(c.telemetry.Meters))))
 	pb.RegisterTripServiceServer(c.grpcServer, &tripgrpc.Server{Create: createUC, Get: getUC, Finish: finisher, Save: saveUC, List: listUC})
 	healthpb.RegisterHealthServer(c.grpcServer, health.NewServer())
 	reflection.Register(c.grpcServer)
@@ -220,6 +230,8 @@ func (c *Container) Run(ctx context.Context) error {
 		return errors.Join(fmt.Errorf("listen: %w", err), c.Close(closeCtx))
 	}
 
+	consumerCtx, stopConsumer := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopConsumer()
 	bgCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
 	var background sync.WaitGroup
 	background.Go(func() { c.cleanup.Run(bgCtx) })
@@ -233,14 +245,15 @@ func (c *Container) Run(ctx context.Context) error {
 	if e != nil {
 		stop()
 		_ = listener.Close()
-		return e
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.ShutdownTimeout)
+		defer cancel()
+		background.Wait()
+		return errors.Join(e, c.Close(closeCtx))
 	}
 	go func() { serveErr <- c.grpcServer.Serve(grpcListener) }()
 	if c.broker != nil {
 		background.Go(func() {
-			if e := c.broker.Run(bgCtx); e != nil {
-				serveErr <- e
-			}
+			c.consumer.Run(consumerCtx)
 		})
 	}
 	go func() { serveErr <- c.server.Serve(listener) }()
@@ -254,6 +267,7 @@ func (c *Container) Run(ctx context.Context) error {
 		}
 	}
 
+	stopConsumer()
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.ShutdownTimeout)
 	defer cancel()
 	if err := c.server.Shutdown(shutdownCtx); err != nil {
@@ -286,7 +300,7 @@ func (c *Container) Run(ctx context.Context) error {
 func (c *Container) Close(ctx context.Context) error {
 	var closeErr error
 	if c.broker != nil {
-		c.broker.Client.Close()
+		closeErr = errors.Join(closeErr, c.broker.Close())
 	}
 	if c.push != nil {
 		c.push.Close()
@@ -294,7 +308,7 @@ func (c *Container) Close(ctx context.Context) error {
 	// Final metric collection calls CountActive, so telemetry must flush while
 	// the pool is still open. Tracing is shut down after metric collection.
 	if c.telemetry != nil {
-		closeErr = c.telemetry.Shutdown(ctx)
+		closeErr = errors.Join(closeErr, c.telemetry.Shutdown(ctx))
 	}
 
 	if c.pool != nil {

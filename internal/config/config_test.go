@@ -121,3 +121,11 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		})
 	}
 }
+
+func TestGRPCPushWithoutHTTPURL(t *testing.T) {
+	exampleEnvironment(t)
+	t.Setenv("PUSH_HTTP_URL", "")
+	t.Setenv("PUSH_GRPC_ADDR", "localhost:9090")
+	_, err := config.Load()
+	require.NoError(t, err)
+}

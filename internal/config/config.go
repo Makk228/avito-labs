@@ -40,7 +40,7 @@ type Positions struct {
 
 type Push struct {
 	GRPCAddr       string        `env:"PUSH_GRPC_ADDR"`
-	URL            string        `env:"PUSH_HTTP_URL,required,notEmpty" validate:"http_url"`
+	URL            string        `env:"PUSH_HTTP_URL" validate:"required_without=GRPCAddr,omitempty,http_url"`
 	RequestTimeout time.Duration `env:"PUSH_REQUEST_TIMEOUT" envDefault:"1s" validate:"gt=0"`
 }
 

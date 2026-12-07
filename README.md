@@ -263,8 +263,10 @@ outbox в этой схеме нет.
 возвращает `duplicate`. Повтор не создаёт новую поездку.
 
 Ошибка обработки → подтверждённая запись DLQ → commit исходного offset.
-Если запись DLQ или commit не удались, consumer возвращает ошибку, процесс
-завершается через общий shutdown и сообщение доступно при следующем запуске.
+При недоступности брокера consumer ожидает восстановления записи DLQ или commit,
+не вызывая обработчик команды повторно и не подтверждая последующие сообщения
+этой партиции. HTTP и gRPC продолжают обслуживать запросы. При завершении процесса
+неподтверждённое сообщение доступно следующему consumer.
 DLQ сохраняет key/value/headers, добавляя `dlq.reason`, `dlq.error`,
 `dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset`, `dlq.occurred_at`.
 Перезапуск между обработкой и commit может повторно доставить команду;
@@ -275,3 +277,25 @@ consumer прекращает брать новые сообщения и зав
 Метрики публикации и обработки: `tripgo.events.published{result}`,
 `tripgo.commands.consumed{result}`. gRPC использует OTel stats handler для метрик
 и трейсов, interceptor для recover и структурированного логирования.
+
+Метрики лабораторной 4: `rpc.server.duration`, `rpc.client.duration`,
+`messaging.publish.duration`, `tripgo.events.published{event_type,result}`,
+`tripgo.commands.consumed{result}`, `tripgo.consumer.lag`.
+Успех обозначается `ok`, повтор команды — `duplicate`, передача в DLQ — `dlq`.
+Lag запрашивается через Kafka Admin API по подтверждённым offset группы.
+Вызовы Push Service логируются с gRPC-кодом и учитываются в клиентской гистограмме.
+
+Компоненты: `internal/grpc/trip/<метод>`, `internal/consumer/tripcommands`,
+`internal/usecase/trip/command`, `internal/repository/commands`, `internal/infra/kafka`.
+
+Проверки: `make generate`, `make lint`, `make test`.
+Интеграционный тест с уже запущенными PostgreSQL и Kafka:
+
+```sh
+LAB4_TEST_DATABASE_URL='postgres://USER:PASSWORD@HOST:PORT/DB?sslmode=disable' \
+LAB4_TEST_BROKERS='HOST:PORT' \
+go test -race -tags=integration -count=1 ./internal/consumer/tripcommands
+```
+
+Тест создаёт топики с уникальным префиксом и проверяет команду, повтор,
+DLQ, последующую команду и событие завершения. Используйте отдельную тестовую БД.
