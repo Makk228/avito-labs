@@ -133,4 +133,14 @@ func (f *Finisher) Finish(ctx context.Context, id uuid.UUID) (model.Trip, error)
 	return t, nil
 }
 
-func (b *Broker) Close() error { err := b.registration.Unregister(); b.Client.Close(); return err }
+func (b *Broker) Close(ctx context.Context) error {
+	err := b.registration.Unregister()
+	b.Client.AllowRebalance()
+	leaveCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if leaveErr := b.Client.LeaveGroupContext(leaveCtx); leaveErr != nil {
+		b.Log.WarnContext(ctx, "leaving Kafka group without broker acknowledgement", "error", leaveErr)
+	}
+	b.Client.Close()
+	return err
+}

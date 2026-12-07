@@ -120,3 +120,76 @@ func TestDeliveryRecoversWithoutRepeatingHandler(t *testing.T) {
 		t.Fatalf("err=%v deliveries=%d commits=%d handled=%d", err, deliveries, commits, p.calls)
 	}
 }
+
+func TestCommandRequiresAllFields(t *testing.T) {
+	for _, field := range []string{"command_id", "user_id", "driver_id", "start_point", "end_point", "price", "issued_at"} {
+		for _, null := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/null=%t", field, null), func(t *testing.T) {
+				r := validRecord()
+				var payload map[string]json.RawMessage
+				if err := json.Unmarshal(r.Value, &payload); err != nil {
+					t.Fatal(err)
+				}
+				if null {
+					payload[field] = json.RawMessage("null")
+				} else {
+					delete(payload, field)
+				}
+				var err error
+				r.Value, err = json.Marshal(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				processor := &fakeProcessor{}
+				c := &Consumer{Processor: processor}
+				if _, err = c.Handle(context.Background(), r); err == nil || processor.calls != 0 {
+					t.Fatal("incomplete command was processed")
+				}
+			})
+		}
+	}
+	for _, field := range []string{"latitude", "longitude"} {
+		t.Run("point/"+field, func(t *testing.T) {
+			r := validRecord()
+			var payload map[string]json.RawMessage
+			if err := json.Unmarshal(r.Value, &payload); err != nil {
+				t.Fatal(err)
+			}
+			coordinates := map[string]float64{"latitude": 0, "longitude": 0}
+			delete(coordinates, field)
+			point, err := json.Marshal(coordinates)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload["start_point"] = point
+			r.Value, err = json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := &Consumer{Processor: &fakeProcessor{}}
+			if _, err = c.Handle(context.Background(), r); err == nil {
+				t.Fatal("missing coordinate accepted")
+			}
+		})
+	}
+}
+
+func TestCommandAllowsUnknownFields(t *testing.T) {
+	r := validRecord()
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(r.Value, &fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["future_extension"] = json.RawMessage(`{"enabled":true}`)
+	value, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Value = value
+	p := &fakeProcessor{}
+	c := &Consumer{Processor: p}
+	_, err = c.Handle(context.Background(), r)
+	if err != nil || p.calls != 1 {
+		t.Fatalf("err=%v calls=%d", err, p.calls)
+	}
+}

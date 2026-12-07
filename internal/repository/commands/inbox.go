@@ -2,27 +2,63 @@ package commands
 
 import (
 	"context"
+	"fmt"
+	"time"
 
+	"github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Makk228/avito-labs/internal/infra/postgres/transaction"
 )
 
-type Inbox struct{ Pool *pgxpool.Pool }
+type Inbox struct {
+	pool    *pgxpool.Pool
+	timeout time.Duration
+}
+
+func New(pool *pgxpool.Pool, timeout time.Duration) *Inbox {
+	return &Inbox{pool: pool, timeout: timeout}
+}
+
+var psql = squirrel.StatementBuilder.PlaceholderFormat(squirrel.Dollar)
 
 func (i *Inbox) Lock(ctx context.Context, id uuid.UUID) error {
-	_, err := transaction.Conn(ctx, i.Pool).Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", id.String())
-	return err
+	ctx, cancel := context.WithTimeout(ctx, i.timeout)
+	defer cancel()
+	query, args, err := psql.Select().Column(squirrel.Expr("pg_advisory_xact_lock(hashtextextended(?, 0))", id.String())).ToSql()
+	if err != nil {
+		return fmt.Errorf("build command lock query: %w", err)
+	}
+	if _, err := transaction.Conn(ctx, i.pool).Exec(ctx, query, args...); err != nil {
+		return fmt.Errorf("lock command: %w", err)
+	}
+	return nil
 }
 
 func (i *Inbox) Processed(ctx context.Context, id uuid.UUID) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, i.timeout)
+	defer cancel()
+	query, args, err := psql.Select("count(*) > 0").From("processed_commands").Where(squirrel.Eq{"command_id": id}).ToSql()
+	if err != nil {
+		return false, fmt.Errorf("build processed command query: %w", err)
+	}
 	var found bool
-	err := transaction.Conn(ctx, i.Pool).QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM processed_commands WHERE command_id=$1)", id).Scan(&found)
-	return found, err
+	if err := transaction.Conn(ctx, i.pool).QueryRow(ctx, query, args...).Scan(&found); err != nil {
+		return false, fmt.Errorf("read processed command: %w", err)
+	}
+	return found, nil
 }
 
 func (i *Inbox) Insert(ctx context.Context, id, tripID uuid.UUID) error {
-	_, err := transaction.Conn(ctx, i.Pool).Exec(ctx, "INSERT INTO processed_commands(command_id,trip_id) VALUES($1,$2)", id, tripID)
-	return err
+	ctx, cancel := context.WithTimeout(ctx, i.timeout)
+	defer cancel()
+	query, args, err := psql.Insert("processed_commands").Columns("command_id", "trip_id").Values(id, tripID).ToSql()
+	if err != nil {
+		return fmt.Errorf("build processed command insert: %w", err)
+	}
+	if _, err := transaction.Conn(ctx, i.pool).Exec(ctx, query, args...); err != nil {
+		return fmt.Errorf("insert processed command: %w", err)
+	}
+	return nil
 }

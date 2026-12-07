@@ -183,7 +183,7 @@ func (c *Container) build(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		c.consumer, err = tripcommands.New(c.broker.Client, &command.Usecase{Transactions: tx, Inbox: &commands.Inbox{Pool: c.pool}, Create: createUC}, c.cfg.DLQTopic, c.log, c.broker.Publish, meter)
+		c.consumer, err = tripcommands.New(c.broker.Client, &command.Usecase{Transactions: tx, Inbox: commands.New(c.pool, c.cfg.DB.QueryTimeout), Create: createUC}, c.cfg.DLQTopic, c.log, c.broker.Publish, meter)
 		if err != nil {
 			return err
 		}
@@ -300,7 +300,7 @@ func (c *Container) Run(ctx context.Context) error {
 func (c *Container) Close(ctx context.Context) error {
 	var closeErr error
 	if c.broker != nil {
-		closeErr = errors.Join(closeErr, c.broker.Close())
+		closeErr = errors.Join(closeErr, c.broker.Close(ctx))
 	}
 	if c.push != nil {
 		c.push.Close()

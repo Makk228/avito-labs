@@ -3,11 +3,14 @@
 package tripcommands_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,7 +19,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
-	"go.opentelemetry.io/otel/metric/noop"
+	"go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/Makk228/avito-labs/internal/consumer/tripcommands"
 	broker "github.com/Makk228/avito-labs/internal/infra/kafka"
@@ -47,13 +51,18 @@ func TestKafkaInboxAndDLQ(t *testing.T) {
 	pool, err := pgxpool.New(ctx, dbURL)
 	require.NoError(t, err)
 	defer pool.Close()
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	failure := make(chan struct{}, 1)
+	log := slog.New(slog.NewTextHandler(recoveryLog{failed: failure}, nil))
+	metricsReader := metric.NewManualReader()
+	provider := metric.NewMeterProvider(metric.WithReader(metricsReader))
+	defer func() { require.NoError(t, provider.Shutdown(context.Background())) }()
+	meter := provider.Meter("test")
 	require.NoError(t, postgres.Migrate(ctx, pool, "up", log))
 	prefix := "lab4-" + uuid.NewString()
 	events, topic, dlq := prefix+"-events", prefix+"-commands", prefix+"-dlq"
-	b, err := broker.New([]string{addr}, prefix, events, topic, log, noop.NewMeterProvider().Meter("test"))
+	b, err := broker.New([]string{addr}, prefix, events, topic, log, meter)
 	require.NoError(t, err)
-	defer b.Client.Close()
+	defer func() { require.NoError(t, b.Close(context.Background())) }()
 	req := kmsg.NewPtrCreateTopicsRequest()
 	for _, name := range []string{events, topic, dlq} {
 		req.Topics = append(req.Topics, kmsg.CreateTopicsRequestTopic{Topic: name, NumPartitions: 3, ReplicationFactor: 1})
@@ -67,8 +76,15 @@ func TestKafkaInboxAndDLQ(t *testing.T) {
 	trips := triprepo.NewTripRepository(pool, 3*time.Second)
 	runtime := system.Runtime{}
 	creator := create.New(create.Dependencies{Transactions: tx, Trips: trips, Idempotency: idempotency.NewIdempotencyRepository(pool, 3*time.Second), Clock: runtime, IDs: runtime, Logger: log, Metrics: metrics{}}, create.Config{KeyTTL: time.Hour})
-	processor := &command.Usecase{Transactions: tx, Inbox: &commands.Inbox{Pool: pool}, Create: creator}
-	c, err := tripcommands.New(b.Client, processor, dlq, log, b.Publish, noop.NewMeterProvider().Meter("test"))
+	processor := &command.Usecase{Transactions: tx, Inbox: commands.New(pool, 3*time.Second), Create: creator}
+	gate := &gatedProcessor{base: processor, started: make(chan struct{}), release: make(chan struct{})}
+	var active tripcommands.Processor = processor
+	const kafkaContainer = "codex-lab4-kafka-check"
+	outage := os.Getenv("LAB4_TEST_KAFKA_CONTAINER") == kafkaContainer
+	if outage {
+		active = gate
+	}
+	c, err := tripcommands.New(b.Client, active, dlq, log, b.Publish, meter)
 	require.NoError(t, err)
 	runCtx, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
@@ -88,6 +104,33 @@ func TestKafkaInboxAndDLQ(t *testing.T) {
 	// Same command twice, malformed message, then another valid command on the same key.
 	records := []*kgo.Record{{Topic: topic, Key: []byte(driver.String()), Value: value}, {Topic: topic, Key: []byte(driver.String()), Value: value}, {Topic: topic, Key: []byte(driver.String()), Value: []byte("broken")}}
 	require.NoError(t, b.Client.ProduceSync(ctx, records...).FirstErr())
+	if outage {
+		select {
+		case <-gate.started:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		require.NoError(t, exec.CommandContext(ctx, "docker", "pause", kafkaContainer).Run())
+		paused := true
+		defer func() {
+			if paused {
+				require.NoError(t, exec.Command("docker", "unpause", kafkaContainer).Run())
+			}
+		}()
+		close(gate.release)
+		select {
+		case <-failure:
+		case <-ctx.Done():
+			t.Fatal("commit did not report outage")
+		}
+		select {
+		case <-done:
+			t.Fatal("consumer exited on broker failure")
+		default:
+		}
+		require.NoError(t, exec.CommandContext(ctx, "docker", "unpause", kafkaContainer).Run())
+		paused = false
+	}
 	require.Eventually(t, func() bool {
 		var n int
 		return pool.QueryRow(ctx, "SELECT count(*) FROM processed_commands WHERE command_id=$1", cmd.CommandID).Scan(&n) == nil && n == 1
@@ -130,4 +173,110 @@ func TestKafkaInboxAndDLQ(t *testing.T) {
 			}
 		}
 	}
+	assertMetrics(t, ctx, metricsReader)
+
+	assertInboxTransactions(t, ctx, processor, pool, finisher)
+}
+
+type recoveryLog struct{ failed chan struct{} }
+
+func (w recoveryLog) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("broker operation failed")) {
+		select {
+		case w.failed <- struct{}{}:
+		default:
+		}
+	}
+	return io.Discard.Write(p)
+}
+
+type gatedProcessor struct {
+	base             tripcommands.Processor
+	once             sync.Once
+	started, release chan struct{}
+}
+
+func (p *gatedProcessor) Execute(ctx context.Context, id uuid.UUID, in model.NewTrip) (string, error) {
+	result, err := p.base.Execute(ctx, id, in)
+	p.once.Do(func() {
+		close(p.started)
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+		}
+	})
+	return result, err
+}
+
+func assertMetrics(t *testing.T, ctx context.Context, metricsReader *metric.ManualReader) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		var snapshot metricdata.ResourceMetrics
+		if err := metricsReader.Collect(ctx, &snapshot); err != nil {
+			return false
+		}
+		sums := map[string]int64{}
+		lag := int64(-1)
+		for _, scope := range snapshot.ScopeMetrics {
+			for _, m := range scope.Metrics {
+				switch data := m.Data.(type) {
+				case metricdata.Sum[int64]:
+					for _, p := range data.DataPoints {
+						result, _ := p.Attributes.Value("result")
+						sums[m.Name+":"+result.AsString()] += p.Value
+					}
+				case metricdata.Gauge[int64]:
+					if m.Name == "tripgo.consumer.lag" && len(data.DataPoints) == 1 {
+						lag = data.DataPoints[0].Value
+					}
+				}
+			}
+		}
+		return lag == 0 && sums["tripgo.commands.consumed:ok"] == 2 && sums["tripgo.commands.consumed:duplicate"] == 1 && sums["tripgo.commands.consumed:dlq"] == 1 && sums["tripgo.events.published:ok"] == 1
+	}, 10*time.Second, 100*time.Millisecond, "commits and group lag must converge to zero")
+}
+
+func assertInboxTransactions(t *testing.T, ctx context.Context, processor *command.Usecase, pool *pgxpool.Pool, finisher *broker.Finisher) {
+	t.Helper()
+	var err error
+	// Concurrent redelivery uses one database transaction per invocation.
+	concurrentID := uuid.New()
+	input := model.NewTrip{UserID: uuid.New(), DriverID: uuid.New(), Price: 10}
+	var wg sync.WaitGroup
+	results := make(chan string, 8)
+	failures := make(chan error, 8)
+	for range 8 {
+		wg.Go(func() { result, err := processor.Execute(ctx, concurrentID, input); results <- result; failures <- err })
+	}
+	wg.Wait()
+	close(results)
+	close(failures)
+	for err := range failures {
+		require.NoError(t, err)
+	}
+	successes, duplicates := 0, 0
+	for result := range results {
+		switch result {
+		case "ok":
+			successes++
+		case "duplicate":
+			duplicates++
+		}
+	}
+	require.Equal(t, 1, successes)
+	require.Equal(t, 7, duplicates)
+	// A busy driver rolls back the inbox write, so the same command can succeed later.
+	retryID := uuid.New()
+	_, err = processor.Execute(ctx, retryID, input)
+	require.Error(t, err)
+	var recorded bool
+	require.NoError(t, pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM processed_commands WHERE command_id=$1)", retryID).Scan(&recorded))
+	require.False(t, recorded)
+	var activeID uuid.UUID
+	require.NoError(t, pool.QueryRow(ctx, "SELECT trip_id FROM processed_commands WHERE command_id=$1", concurrentID).Scan(&activeID))
+	_, err = finisher.Base.Finish(ctx, activeID)
+	require.NoError(t, err)
+	result, err := processor.Execute(ctx, retryID, input)
+	require.NoError(t, err)
+	require.Equal(t, "ok", result)
 }

@@ -45,6 +45,18 @@ type Command struct {
 }
 
 func (c *Consumer) Handle(ctx context.Context, r *kgo.Record) (string, error) {
+	if err := requiredFields(r.Value, "command_id", "user_id", "driver_id", "start_point", "end_point", "price", "issued_at"); err != nil {
+		return "", err
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(r.Value, &raw); err != nil {
+		return "", err
+	}
+	for _, field := range []string{"start_point", "end_point"} {
+		if err := requiredFields(raw[field], "latitude", "longitude"); err != nil {
+			return "", fmt.Errorf("%s: %w", field, err)
+		}
+	}
 	var cmd Command
 	if err := json.Unmarshal(r.Value, &cmd); err != nil {
 		return "", err
@@ -172,4 +184,18 @@ func (c *Consumer) Run(ctx context.Context) {
 		wg.Wait()
 		c.Client.AllowRebalance()
 	}
+}
+
+func requiredFields(data []byte, names ...string) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for _, name := range names {
+		value, ok := fields[name]
+		if !ok || string(value) == "null" {
+			return fmt.Errorf("required field %s is missing", name)
+		}
+	}
+	return nil
 }

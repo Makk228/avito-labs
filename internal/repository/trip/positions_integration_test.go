@@ -189,6 +189,10 @@ func TestPositionMigrationsCanBeRolledBackAndAppliedAgain(t *testing.T) {
 	ctx := context.Background()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
+	require.NoError(t, postgres.Migrate(ctx, pool, "down", log)) // command inbox
+	var inboxExists bool
+	require.NoError(t, pool.QueryRow(ctx, "SELECT to_regclass('processed_commands') IS NOT NULL").Scan(&inboxExists))
+	assert.False(t, inboxExists)
 	require.NoError(t, postgres.Migrate(ctx, pool, "down", log)) // concurrent index
 	require.NoError(t, postgres.Migrate(ctx, pool, "down", log)) // positions and watermark
 	var count int
@@ -198,6 +202,8 @@ func TestPositionMigrationsCanBeRolledBackAndAppliedAgain(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, count)
 	require.NoError(t, postgres.Migrate(ctx, pool, "up", log))
+	require.NoError(t, pool.QueryRow(ctx, "SELECT to_regclass('processed_commands') IS NOT NULL").Scan(&inboxExists))
+	assert.True(t, inboxExists)
 
 	var indexExists bool
 	err = pool.QueryRow(ctx, `

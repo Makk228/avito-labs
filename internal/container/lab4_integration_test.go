@@ -73,7 +73,11 @@ func TestLab4HTTPGRPCAndBrokerOutage(t *testing.T) {
 	runCtx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- app.Run(runCtx) }()
+	stopped := false
 	defer func() {
+		if stopped {
+			return
+		}
 		stop()
 		select {
 		case err := <-done:
@@ -122,4 +126,13 @@ func TestLab4HTTPGRPCAndBrokerOutage(t *testing.T) {
 	require.NoError(t, response.Body.Close())
 	require.Equal(t, http.StatusOK, response.StatusCode)
 	checkHTTP()
+	// Keep Kafka paused through shutdown: leaving the group must be bounded.
+	stop()
+	select {
+	case err := <-done:
+		stopped = true
+		require.NoError(t, err)
+	case <-time.After(7 * time.Second):
+		t.Fatal("shutdown blocked on unavailable Kafka")
+	}
 }
