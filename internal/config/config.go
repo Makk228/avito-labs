@@ -1,3 +1,4 @@
+// Package config parses and validates environment configuration.
 package config
 
 import (
@@ -5,140 +6,103 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"strconv"
+	"reflect"
 	"strings"
 	"time"
+
+	"github.com/caarlos0/env/v11"
+	"github.com/go-playground/validator/v10"
 )
 
 type Config struct {
-	LogLevel        slog.Level
-	ShutdownTimeout time.Duration
+	GRPCAddr        string        `env:"GRPC_ADDR" envDefault:":9091"`
+	Brokers         string        `env:"BROKER_BROKERS"`
+	EventsTopic     string        `env:"TRIP_EVENTS_TOPIC" envDefault:"trip.events.v1"`
+	CommandsTopic   string        `env:"TRIP_COMMANDS_TOPIC" envDefault:"trip.commands.v1"`
+	DLQTopic        string        `env:"TRIP_COMMANDS_DLQ_TOPIC" envDefault:"trip.commands.v1.dlq"`
+	ConsumerGroup   string        `env:"CONSUMER_GROUP" envDefault:"trip-service"`
+	LogLevel        slog.Level    `env:"LOG_LEVEL,required,notEmpty" validate:"oneof=-4 0 4 8"`
+	ShutdownTimeout time.Duration `env:"SHUTDOWN_TIMEOUT,required,notEmpty" validate:"gt=0"`
+	HTTP            HTTP
+	DB              DB
+	Idempotency     Idempotency
+	Telemetry       Telemetry
+	Positions       Positions
+	Push            Push
+}
 
-	HTTP        HTTP
-	DB          DB
-	Idempotency Idempotency
+type Positions struct {
+	CheckInterval time.Duration `env:"POSITION_CHECK_INTERVAL" envDefault:"30s" validate:"gt=0"`
+	StaleAfter    time.Duration `env:"POSITION_STALE_AFTER" envDefault:"60s" validate:"gt=0"`
+	Workers       int           `env:"POSITION_WORKERS" envDefault:"4" validate:"gt=0"`
+	QueueSize     int           `env:"POSITION_QUEUE_SIZE" envDefault:"100" validate:"gt=0"`
+}
+
+type Push struct {
+	GRPCAddr       string        `env:"PUSH_GRPC_ADDR"`
+	URL            string        `env:"PUSH_HTTP_URL" validate:"required_without=GRPCAddr,omitempty,http_url"`
+	RequestTimeout time.Duration `env:"PUSH_REQUEST_TIMEOUT" envDefault:"1s" validate:"gt=0"`
 }
 
 type HTTP struct {
-	Addr              string
-	ReadTimeout       time.Duration
-	ReadHeaderTimeout time.Duration
-	WriteTimeout      time.Duration
-	IdleTimeout       time.Duration
+	Addr              string        `env:"HTTP_ADDR,required,notEmpty" validate:"required"`
+	ReadTimeout       time.Duration `env:"HTTP_READ_TIMEOUT,required,notEmpty" validate:"gt=0"`
+	ReadHeaderTimeout time.Duration `env:"HTTP_READ_HEADER_TIMEOUT,required,notEmpty" validate:"gt=0"`
+	WriteTimeout      time.Duration `env:"HTTP_WRITE_TIMEOUT,required,notEmpty" validate:"gt=0"`
+	IdleTimeout       time.Duration `env:"HTTP_IDLE_TIMEOUT,required,notEmpty" validate:"gt=0"`
 }
 
 type DB struct {
-	URL             string
-	MaxConns        int32
-	MinConns        int32
-	MaxConnLifetime time.Duration
-	ConnectTimeout  time.Duration
-	QueryTimeout    time.Duration
+	URL             string        `env:"DATABASE_URL,required,notEmpty" validate:"required"`
+	MaxConns        int32         `env:"DATABASE_MAX_CONNS,required,notEmpty" validate:"gt=0"`
+	MinConns        int32         `env:"DATABASE_MIN_CONNS,required,notEmpty" validate:"gte=0,ltefield=MaxConns"`
+	MaxConnLifetime time.Duration `env:"DATABASE_MAX_CONN_LIFETIME,required,notEmpty" validate:"gt=0"`
+	ConnectTimeout  time.Duration `env:"DATABASE_CONNECT_TIMEOUT,required,notEmpty" validate:"gt=0"`
+	QueryTimeout    time.Duration `env:"DATABASE_QUERY_TIMEOUT,required,notEmpty" validate:"gt=0"`
 }
 
 type Idempotency struct {
-	KeyTTL          time.Duration
-	CleanupInterval time.Duration
+	KeyTTL          time.Duration `env:"IDEMPOTENCY_KEY_TTL,required,notEmpty" validate:"gt=0"`
+	CleanupInterval time.Duration `env:"IDEMPOTENCY_CLEANUP_INTERVAL,required,notEmpty" validate:"gt=0"`
+}
+
+type Telemetry struct {
+	Version    string   `env:"SERVICE_VERSION,required,notEmpty" validate:"required"`
+	Endpoint   string   `env:"OTEL_EXPORTER_OTLP_ENDPOINT,required,notEmpty" validate:"http_url"`
+	Protocol   string   `env:"OTEL_EXPORTER_OTLP_PROTOCOL,required,notEmpty" validate:"oneof=grpc http/protobuf"`
+	Sampler    string   `env:"OTEL_TRACES_SAMPLER,required,notEmpty" validate:"oneof=always_on always_off traceidratio parentbased_always_on parentbased_always_off parentbased_traceidratio"`
+	SamplerArg *float64 `env:"OTEL_TRACES_SAMPLER_ARG" validate:"required_if=Sampler traceidratio,required_if=Sampler parentbased_traceidratio,omitempty,gte=0,lte=1"`
 }
 
 func Load() (Config, error) {
-	var r reader
+	var cfg Config
+	parseErr := env.ParseWithOptions(&cfg, env.Options{Environment: environment()})
 
-	cfg := Config{
-		LogLevel:        r.logLevel("LOG_LEVEL"),
-		ShutdownTimeout: r.duration("SHUTDOWN_TIMEOUT"),
-		HTTP: HTTP{
-			Addr:              r.str("HTTP_ADDR"),
-			ReadTimeout:       r.duration("HTTP_READ_TIMEOUT"),
-			ReadHeaderTimeout: r.duration("HTTP_READ_HEADER_TIMEOUT"),
-			WriteTimeout:      r.duration("HTTP_WRITE_TIMEOUT"),
-			IdleTimeout:       r.duration("HTTP_IDLE_TIMEOUT"),
-		},
-		DB: DB{
-			URL:             r.str("DATABASE_URL"),
-			MaxConns:        r.int32("DATABASE_MAX_CONNS", 1),
-			MinConns:        r.int32("DATABASE_MIN_CONNS", 0),
-			MaxConnLifetime: r.duration("DATABASE_MAX_CONN_LIFETIME"),
-			ConnectTimeout:  r.duration("DATABASE_CONNECT_TIMEOUT"),
-			QueryTimeout:    r.duration("DATABASE_QUERY_TIMEOUT"),
-		},
-		Idempotency: Idempotency{
-			KeyTTL:          r.duration("IDEMPOTENCY_KEY_TTL"),
-			CleanupInterval: r.duration("IDEMPOTENCY_CLEANUP_INTERVAL"),
-		},
+	rules := validator.New(validator.WithRequiredStructEnabled())
+	rules.RegisterTagNameFunc(func(field reflect.StructField) string {
+		name, _, _ := strings.Cut(field.Tag.Get("env"), ",")
+		if name != "" {
+			return name
+		}
+
+		return field.Name
+	})
+
+	if err := errors.Join(parseErr, rules.Struct(cfg)); err != nil {
+		return Config{}, fmt.Errorf("invalid configuration: %w", err)
 	}
 
-	if cfg.DB.MinConns > cfg.DB.MaxConns {
-		r.fail("DATABASE_MIN_CONNS (%d) must not exceed DATABASE_MAX_CONNS (%d)", cfg.DB.MinConns, cfg.DB.MaxConns)
-	}
-
-	if err := errors.Join(r.errs...); err != nil {
-		return Config{}, fmt.Errorf("invalid configuration:\n%w", err)
-	}
 	return cfg, nil
 }
 
-type reader struct {
-	errs []error
-}
+func environment() map[string]string {
+	values := make(map[string]string)
+	for _, entry := range os.Environ() {
+		key, value, found := strings.Cut(entry, "=")
+		if found {
+			values[key] = strings.TrimSpace(value)
+		}
+	}
 
-func (r *reader) fail(format string, args ...any) {
-	r.errs = append(r.errs, fmt.Errorf(format, args...))
-}
-
-func (r *reader) str(key string) string {
-	v, ok := os.LookupEnv(key)
-	v = strings.TrimSpace(v)
-	if !ok || v == "" {
-		r.fail("%s is required", key)
-		return ""
-	}
-	return v
-}
-
-func (r *reader) duration(key string) time.Duration {
-	raw := r.str(key)
-	if raw == "" {
-		return 0
-	}
-	d, err := time.ParseDuration(raw)
-	if err != nil {
-		r.fail("%s: invalid duration %q", key, raw)
-		return 0
-	}
-	if d <= 0 {
-		r.fail("%s must be positive, got %s", key, raw)
-		return 0
-	}
-	return d
-}
-
-func (r *reader) int32(key string, minValue int32) int32 {
-	raw := r.str(key)
-	if raw == "" {
-		return 0
-	}
-	n, err := strconv.ParseInt(raw, 10, 32)
-	if err != nil {
-		r.fail("%s: invalid integer %q", key, raw)
-		return 0
-	}
-	if int32(n) < minValue {
-		r.fail("%s must be at least %d, got %d", key, minValue, n)
-		return 0
-	}
-	return int32(n)
-}
-
-func (r *reader) logLevel(key string) slog.Level {
-	raw := r.str(key)
-	if raw == "" {
-		return slog.LevelInfo
-	}
-	var level slog.Level
-	if err := level.UnmarshalText([]byte(raw)); err != nil {
-		r.fail("%s: unknown log level %q (want debug, info, warn or error)", key, raw)
-		return slog.LevelInfo
-	}
-	return level
+	return values
 }
