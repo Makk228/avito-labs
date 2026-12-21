@@ -45,7 +45,10 @@ type command struct {
 	Data        map[string]string `json:"data"`
 }
 
-type HTTPError struct{ StatusCode int }
+type HTTPError struct {
+	StatusCode int
+	RetryAfter string
+}
 
 func (e *HTTPError) Error() string { return fmt.Sprintf("push returned HTTP %d", e.StatusCode) }
 
@@ -76,7 +79,7 @@ func New(deps Dependencies, cfg Config) (*Gateway, error) {
 
 func (g *Gateway) RequestPosition(ctx context.Context, trip model.StaleTrip) error {
 	body, err := json.Marshal(command{
-		RequestID:   g.ids.NewID().String(),
+		RequestID:   requestID(ctx, g.ids.NewID),
 		RecipientID: trip.DriverID,
 		Kind:        "REQUEST_POSITION",
 		Data:        map[string]string{"trip_id": trip.ID.String()},
@@ -101,7 +104,7 @@ func (g *Gateway) RequestPosition(ctx context.Context, trip model.StaleTrip) err
 	defer res.Body.Close()
 
 	if res.StatusCode != http.StatusAccepted {
-		return &HTTPError{StatusCode: res.StatusCode}
+		return &HTTPError{StatusCode: res.StatusCode, RetryAfter: res.Header.Get("Retry-After")}
 	}
 
 	if _, err := io.Copy(io.Discard, io.LimitReader(res.Body, maxResponseBytes)); err != nil {

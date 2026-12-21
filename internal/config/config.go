@@ -15,6 +15,8 @@ import (
 )
 
 type Config struct {
+	Resilience      Resilience
+	Outbox          Outbox
 	GRPCAddr        string        `env:"GRPC_ADDR" envDefault:":9091"`
 	Brokers         string        `env:"BROKER_BROKERS"`
 	EventsTopic     string        `env:"TRIP_EVENTS_TOPIC" envDefault:"trip.events.v1"`
@@ -105,4 +107,21 @@ func environment() map[string]string {
 	}
 
 	return values
+}
+
+// Resilience applies one bounded policy to push attempts and broker publication.
+type Resilience struct {
+	MaxAttempts    int           `env:"PUSH_RETRY_MAX_ATTEMPTS" envDefault:"3" validate:"gt=0"`
+	Initial        time.Duration `env:"PUSH_BACKOFF_INITIAL" envDefault:"100ms" validate:"gt=0"`
+	Max            time.Duration `env:"PUSH_BACKOFF_MAX" envDefault:"2s" validate:"gtefield=Initial"`
+	Multiplier     float64       `env:"PUSH_BACKOFF_MULTIPLIER" envDefault:"2" validate:"gte=1"`
+	Jitter         float64       `env:"PUSH_BACKOFF_JITTER" envDefault:"0.2" validate:"gt=0,lte=1"`
+	RPS            float64       `env:"PUSH_RATE_LIMIT_RPS" envDefault:"20" validate:"gt=0"`
+	Burst          int           `env:"PUSH_RATE_LIMIT_BURST" envDefault:"40" validate:"gt=0"`
+	TaskTimeout    time.Duration `env:"PUSH_TASK_TIMEOUT" envDefault:"3s" validate:"gt=0"`
+	PublishTimeout time.Duration `env:"BROKER_PUBLISH_TIMEOUT" envDefault:"5s" validate:"gt=0"`
+}
+type Outbox struct {
+	PollInterval time.Duration `env:"OUTBOX_POLL_INTERVAL" envDefault:"1s" validate:"gt=0"`
+	BatchSize    int           `env:"OUTBOX_BATCH_SIZE" envDefault:"100" validate:"gt=0"`
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -26,14 +27,17 @@ import (
 	broker "github.com/Makk228/avito-labs/internal/infra/kafka"
 	"github.com/Makk228/avito-labs/internal/infra/postgres"
 	"github.com/Makk228/avito-labs/internal/infra/postgres/transaction"
+	"github.com/Makk228/avito-labs/internal/infra/retry"
 	"github.com/Makk228/avito-labs/internal/infra/system"
 	"github.com/Makk228/avito-labs/internal/model"
 	"github.com/Makk228/avito-labs/internal/repository/commands"
 	"github.com/Makk228/avito-labs/internal/repository/idempotency"
+	outboxrepo "github.com/Makk228/avito-labs/internal/repository/outbox"
 	triprepo "github.com/Makk228/avito-labs/internal/repository/trip"
 	"github.com/Makk228/avito-labs/internal/usecase/trip/command"
 	"github.com/Makk228/avito-labs/internal/usecase/trip/create"
 	"github.com/Makk228/avito-labs/internal/usecase/trip/finish"
+	outboxworker "github.com/Makk228/avito-labs/internal/worker/outbox"
 )
 
 type metrics struct{}
@@ -48,7 +52,20 @@ func TestKafkaInboxAndDLQ(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
+	admin, err := pgxpool.New(ctx, dbURL)
+	require.NoError(t, err)
+	defer admin.Close()
+	schema := pgx.Identifier{"consumer_" + uuid.NewString()}.Sanitize()
+	_, err = admin.Exec(ctx, "CREATE SCHEMA "+schema)
+	require.NoError(t, err)
+	defer func() {
+		_, err := admin.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
+		require.NoError(t, err)
+	}()
+	poolConfig, err := pgxpool.ParseConfig(dbURL)
+	require.NoError(t, err)
+	poolConfig.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	require.NoError(t, err)
 	defer pool.Close()
 	failure := make(chan struct{}, 1)
@@ -144,9 +161,13 @@ func TestKafkaInboxAndDLQ(t *testing.T) {
 	defer reader.Close()
 	var tripID uuid.UUID
 	require.NoError(t, pool.QueryRow(ctx, "SELECT trip_id FROM processed_commands WHERE command_id=$1", cmd.CommandID).Scan(&tripID))
-	finisher := &broker.Finisher{Base: finish.New(finish.Dependencies{Transactions: tx, Trips: trips, Clock: runtime, Logger: log, Metrics: metrics{}}), Broker: b}
+	eventsRepo := outboxrepo.New(pool, 3*time.Second)
+	finisher := finish.New(finish.Dependencies{Transactions: tx, Trips: trips, Clock: runtime, Logger: log, Metrics: metrics{}, Events: eventsRepo})
 	_, err = finisher.Finish(ctx, tripID)
 	require.NoError(t, err)
+	publisher, err := outboxworker.New(eventsRepo, tx, b, outboxworker.Config{PollInterval: time.Second, PublishTimeout: 5 * time.Second, BatchSize: 100, Topic: events, Backoff: retry.Policy{MaxAttempts: 3, Initial: time.Second, Max: time.Minute, Multiplier: 2, Jitter: 0.2}}, meter, log)
+	require.NoError(t, err)
+	require.NoError(t, publisher.Once(ctx))
 	cmd.CommandID = uuid.New()
 	value, err = json.Marshal(cmd)
 	require.NoError(t, err)
@@ -236,7 +257,7 @@ func assertMetrics(t *testing.T, ctx context.Context, metricsReader *metric.Manu
 	}, 10*time.Second, 100*time.Millisecond, "commits and group lag must converge to zero")
 }
 
-func assertInboxTransactions(t *testing.T, ctx context.Context, processor *command.Usecase, pool *pgxpool.Pool, finisher *broker.Finisher) {
+func assertInboxTransactions(t *testing.T, ctx context.Context, processor *command.Usecase, pool *pgxpool.Pool, finisher *finish.Usecase) {
 	t.Helper()
 	var err error
 	// Concurrent redelivery uses one database transaction per invocation.
@@ -274,7 +295,7 @@ func assertInboxTransactions(t *testing.T, ctx context.Context, processor *comma
 	require.False(t, recorded)
 	var activeID uuid.UUID
 	require.NoError(t, pool.QueryRow(ctx, "SELECT trip_id FROM processed_commands WHERE command_id=$1", concurrentID).Scan(&activeID))
-	_, err = finisher.Base.Finish(ctx, activeID)
+	_, err = finisher.Finish(ctx, activeID)
 	require.NoError(t, err)
 	result, err := processor.Execute(ctx, retryID, input)
 	require.NoError(t, err)

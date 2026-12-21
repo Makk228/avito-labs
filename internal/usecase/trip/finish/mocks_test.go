@@ -239,3 +239,41 @@ func (mr *MockclockMockRecorder) Now() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Now", reflect.TypeOf((*Mockclock)(nil).Now))
 }
+
+// MockeventRecorder is a mock of eventRecorder interface.
+type MockeventRecorder struct {
+	ctrl     *gomock.Controller
+	recorder *MockeventRecorderMockRecorder
+	isgomock struct{}
+}
+
+// MockeventRecorderMockRecorder is the mock recorder for MockeventRecorder.
+type MockeventRecorderMockRecorder struct {
+	mock *MockeventRecorder
+}
+
+// NewMockeventRecorder creates a new mock instance.
+func NewMockeventRecorder(ctrl *gomock.Controller) *MockeventRecorder {
+	mock := &MockeventRecorder{ctrl: ctrl}
+	mock.recorder = &MockeventRecorderMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockeventRecorder) EXPECT() *MockeventRecorderMockRecorder {
+	return m.recorder
+}
+
+// Enqueue mocks base method.
+func (m *MockeventRecorder) Enqueue(arg0 context.Context, arg1 model.Trip) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Enqueue", arg0, arg1)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Enqueue indicates an expected call of Enqueue.
+func (mr *MockeventRecorderMockRecorder) Enqueue(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Enqueue", reflect.TypeOf((*MockeventRecorder)(nil).Enqueue), arg0, arg1)
+}

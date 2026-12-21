@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -34,11 +35,14 @@ import (
 	broker "github.com/Makk228/avito-labs/internal/infra/kafka"
 	"github.com/Makk228/avito-labs/internal/infra/postgres"
 	"github.com/Makk228/avito-labs/internal/infra/postgres/transaction"
+	"github.com/Makk228/avito-labs/internal/infra/ratelimit"
+	"github.com/Makk228/avito-labs/internal/infra/retry"
 	"github.com/Makk228/avito-labs/internal/infra/system"
 	"github.com/Makk228/avito-labs/internal/infra/telemetry"
 	"github.com/Makk228/avito-labs/internal/model"
 	"github.com/Makk228/avito-labs/internal/repository/commands"
 	"github.com/Makk228/avito-labs/internal/repository/idempotency"
+	outboxrepo "github.com/Makk228/avito-labs/internal/repository/outbox"
 	positionrepo "github.com/Makk228/avito-labs/internal/repository/position"
 	triprepo "github.com/Makk228/avito-labs/internal/repository/trip"
 	"github.com/Makk228/avito-labs/internal/usecase/position/list"
@@ -48,10 +52,12 @@ import (
 	"github.com/Makk228/avito-labs/internal/usecase/trip/finish"
 	"github.com/Makk228/avito-labs/internal/usecase/trip/get"
 	"github.com/Makk228/avito-labs/internal/worker/keycleanup"
+	outboxworker "github.com/Makk228/avito-labs/internal/worker/outbox"
 	"github.com/Makk228/avito-labs/internal/worker/positions"
 )
 
 type Container struct {
+	outbox    *outboxworker.Worker
 	consumer  *tripcommands.Consumer
 	cfg       config.Config
 	log       *slog.Logger
@@ -134,6 +140,16 @@ func (c *Container) build(ctx context.Context) error {
 		return err
 	}
 
+	policy := retry.Policy{MaxAttempts: c.cfg.Resilience.MaxAttempts, Initial: c.cfg.Resilience.Initial, Max: c.cfg.Resilience.Max, Multiplier: c.cfg.Resilience.Multiplier, Jitter: c.cfg.Resilience.Jitter}
+	retries, err := retry.New(policy, meter, c.log)
+	if err != nil {
+		return err
+	}
+	limiter, err := ratelimit.New(c.cfg.Resilience.RPS, c.cfg.Resilience.Burst, time.Now, meter)
+	if err != nil {
+		return err
+	}
+	c.push = &push.Resilient{Base: c.push, Retry: retries, Limiter: limiter, Budget: c.cfg.Resilience.TaskTimeout, Log: c.log}
 	c.positions = positions.New(positions.Dependencies{
 		Trips:   trips,
 		Push:    c.push,
@@ -147,7 +163,7 @@ func (c *Container) build(ctx context.Context) error {
 		StaleAfter:      c.cfg.Positions.StaleAfter,
 		Workers:         c.cfg.Positions.Workers,
 		QueueSize:       c.cfg.Positions.QueueSize,
-		RequestTimeout:  c.cfg.Push.RequestTimeout,
+		RequestTimeout:  c.cfg.Resilience.TaskTimeout,
 		ShutdownTimeout: c.cfg.ShutdownTimeout,
 	})
 	points := positionrepo.New(c.pool, c.cfg.DB.QueryTimeout)
@@ -170,7 +186,9 @@ func (c *Container) build(ctx context.Context) error {
 		Metrics:      counters,
 	}, create.Config{KeyTTL: c.cfg.Idempotency.KeyTTL})
 	getUC := get.New(trips)
+	events := outboxrepo.New(c.pool, c.cfg.DB.QueryTimeout)
 	finishUC := finish.New(finish.Dependencies{
+		Events:       events,
 		Transactions: tx,
 		Trips:        trips,
 		Clock:        runtime,
@@ -188,7 +206,11 @@ func (c *Container) build(ctx context.Context) error {
 			return err
 		}
 		c.consumer.DrainTimeout = c.cfg.ShutdownTimeout
-		finisher = &broker.Finisher{Base: finishUC, Broker: c.broker}
+		c.broker.Retry = retries
+		c.outbox, err = outboxworker.New(events, tx, c.broker, outboxworker.Config{PollInterval: c.cfg.Outbox.PollInterval, PublishTimeout: c.cfg.Resilience.PublishTimeout, BatchSize: c.cfg.Outbox.BatchSize, Topic: c.cfg.EventsTopic, Backoff: policy}, meter, c.log)
+		if err != nil {
+			return err
+		}
 	}
 	interceptor, err := tripgrpc.Interceptor(c.log, meter)
 	if err != nil {
@@ -235,6 +257,9 @@ func (c *Container) Run(ctx context.Context) error {
 	bgCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
 	var background sync.WaitGroup
 	background.Go(func() { c.cleanup.Run(bgCtx) })
+	if c.outbox != nil {
+		background.Go(func() { c.outbox.Run(bgCtx) })
+	}
 	background.Go(func() { c.positions.Run(bgCtx) })
 	serveErr := make(chan error, 3)
 	grpcAddr := c.cfg.GRPCAddr

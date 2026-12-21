@@ -36,7 +36,7 @@ func NewGRPC(addr string, timeout time.Duration, log *slog.Logger, tp trace.Trac
 		code := status.Code(err)
 		duration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(attribute.String("rpc.method", method), attribute.Int("rpc.grpc.status_code", int(code))))
 		if err != nil {
-			log.ErrorContext(ctx, "push grpc failed", "code", code.String(), "error", err)
+			log.WarnContext(ctx, "push grpc failed", "code", code.String(), "error", err)
 		}
 		return err
 	}
@@ -50,7 +50,7 @@ func NewGRPC(addr string, timeout time.Duration, log *slog.Logger, tp trace.Trac
 func (g *GRPCGateway) RequestPosition(ctx context.Context, t model.StaleTrip) error {
 	ctx, cancel := context.WithTimeout(ctx, g.timeout)
 	defer cancel()
-	_, err := g.client.SendPush(ctx, &pb.SendPushRequest{RequestId: uuid.NewString(), RecipientId: t.DriverID.String(), Kind: pb.PushKind_PUSH_KIND_REQUEST_POSITION, Data: map[string]string{"trip_id": t.ID.String()}})
+	_, err := g.client.SendPush(ctx, &pb.SendPushRequest{RequestId: requestID(ctx, uuid.New), RecipientId: t.DriverID.String(), Kind: pb.PushKind_PUSH_KIND_REQUEST_POSITION, Data: map[string]string{"trip_id": t.ID.String()}})
 	return err
 }
 func (g *GRPCGateway) Close() { _ = g.conn.Close() }

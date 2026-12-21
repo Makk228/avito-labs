@@ -189,6 +189,7 @@ func TestPositionMigrationsCanBeRolledBackAndAppliedAgain(t *testing.T) {
 	ctx := context.Background()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
+	require.NoError(t, postgres.Migrate(ctx, pool, "down", log)) // outbox
 	require.NoError(t, postgres.Migrate(ctx, pool, "down", log)) // command inbox
 	var inboxExists bool
 	require.NoError(t, pool.QueryRow(ctx, "SELECT to_regclass('processed_commands') IS NOT NULL").Scan(&inboxExists))

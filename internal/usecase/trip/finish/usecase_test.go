@@ -216,3 +216,17 @@ func TestFinish(t *testing.T) {
 		})
 	}
 }
+
+func TestFinishOutboxFailureRollsBack(t *testing.T) {
+	f := newFixture(t)
+	events := NewMockeventRecorder(gomock.NewController(t))
+	failure := errors.New("outbox insert failed")
+	f.transaction(failure, failure)
+	f.fetchActive()
+	f.update(model.FinishTripResult{Trip: f.completed, Updated: true}, nil)
+	f.history(nil)
+	events.EXPECT().Enqueue(f.txCtx, f.completed).Return(failure)
+	uc := finish.New(finish.Dependencies{Transactions: f.tx, Trips: f.repo, Clock: f.clock, Logger: f.log, Metrics: f.metrics, Events: events})
+	_, err := uc.Finish(f.ctx, f.active.ID)
+	require.ErrorIs(t, err, failure)
+}

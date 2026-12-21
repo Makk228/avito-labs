@@ -37,6 +37,7 @@ func TestShutdownCollectsGaugeBeforeClosingDatabase(t *testing.T) {
 	defer collector.Close()
 
 	cfg := config.Config{
+		Resilience:      config.Resilience{MaxAttempts: 3, Initial: time.Millisecond, Max: time.Second, Multiplier: 2, Jitter: 0.2, RPS: 20, Burst: 40, TaskTimeout: 3 * time.Second, PublishTimeout: 5 * time.Second},
 		ShutdownTimeout: 5 * time.Second,
 		HTTP: config.HTTP{
 			Addr:              "127.0.0.1:0",

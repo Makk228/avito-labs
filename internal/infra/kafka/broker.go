@@ -3,22 +3,25 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
+	"github.com/Makk228/avito-labs/internal/domain/event"
+	"github.com/Makk228/avito-labs/internal/infra/retry"
 	"github.com/Makk228/avito-labs/internal/model"
 )
 
-type finisher interface {
-	Finish(context.Context, uuid.UUID) (model.Trip, error)
-}
 type Broker struct {
+	Retry        *retry.Retry
 	registration metric.Registration
 	Client       *kgo.Client
 	Events       string
@@ -28,7 +31,7 @@ type Broker struct {
 }
 
 func New(seeds []string, group, events, commands string, log *slog.Logger, meter metric.Meter) (*Broker, error) {
-	c, err := kgo.NewClient(kgo.SeedBrokers(seeds...), kgo.ConsumerGroup(group), kgo.ConsumeTopics(commands), kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll(), kgo.RecordDeliveryTimeout(5*time.Second))
+	c, err := kgo.NewClient(kgo.SeedBrokers(seeds...), kgo.ConsumerGroup(group), kgo.ConsumeTopics(commands), kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll(), kgo.RecordDeliveryTimeout(5*time.Second), kgo.RecordRetries(0), kgo.DisableIdempotentWrite(), kgo.MaxProduceRequestsInflightPerBroker(1))
 	if err != nil {
 		return nil, err
 	}
@@ -79,58 +82,48 @@ func New(seeds []string, group, events, commands string, log *slog.Logger, meter
 
 func (b *Broker) Publish(ctx context.Context, r *kgo.Record) error {
 	start := time.Now()
-	err := b.Client.ProduceSync(ctx, r).FirstErr()
+	send := func(ctx context.Context) error {
+		// The client may finish an in-flight write after cancellation. Keep its
+		// record private and never wait past the task deadline for its callback.
+		record := *r
+		result := make(chan error, 1)
+		b.Client.Produce(ctx, &record, func(_ *kgo.Record, err error) { result <- err })
+		select {
+		case err := <-result:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	var err error
+	if b.Retry == nil {
+		err = send(ctx)
+	} else {
+		err = b.Retry.Do(ctx, "kafka.publish", send, retryable)
+	}
+	if r.Topic == b.Events {
+		result := "ok"
+		if err != nil {
+			result = "error"
+		}
+		b.Published.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result), attribute.String("event_type", "trip.completed")))
+	}
 	b.Duration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(attribute.String("messaging.destination.name", r.Topic)))
 	return err
 }
 
-type Completed struct {
-	EventID    string     `json:"event_id"`
-	EventType  string     `json:"event_type"`
-	TripID     uuid.UUID  `json:"trip_id"`
-	UserID     uuid.UUID  `json:"user_id"`
-	DriverID   uuid.UUID  `json:"driver_id"`
-	Price      int64      `json:"price"`
-	StartedAt  time.Time  `json:"started_at"`
-	FinishedAt *time.Time `json:"finished_at"`
-	OccurredAt time.Time  `json:"occurred_at"`
-}
+type Completed = event.Completed
 
 func Event(t model.Trip) (*kgo.Record, error) {
-	e := Completed{uuid.NewString(), "trip.completed", t.ID, t.UserID, t.DriverID, t.Price, t.StartedAt, t.FinishedAt, time.Now().UTC()}
+	if t.FinishedAt == nil {
+		return nil, fmt.Errorf("completion event requires finished_at")
+	}
+	e := event.NewCompleted(t)
 	v, err := json.Marshal(e)
 	if err != nil {
 		return nil, err
 	}
 	return &kgo.Record{Key: []byte(t.ID.String()), Value: v, Headers: []kgo.RecordHeader{{Key: "event_type", Value: []byte(e.EventType)}, {Key: "event_id", Value: []byte(e.EventID)}, {Key: "content-type", Value: []byte("application/json")}}}, nil
-}
-
-type Finisher struct {
-	Base   finisher
-	Broker *Broker
-}
-
-func (f *Finisher) Finish(ctx context.Context, id uuid.UUID) (model.Trip, error) {
-	t, e := f.Base.Finish(ctx, id)
-	if e != nil {
-		return t, e
-	}
-	r, err := Event(t)
-	if err != nil {
-		f.Broker.Log.ErrorContext(ctx, "encode completion failed", "error", err)
-		f.Broker.Published.Add(ctx, 1, metric.WithAttributes(attribute.String("result", "error"), attribute.String("event_type", "trip.completed")))
-		return t, nil
-	}
-	r.Topic = f.Broker.Events
-	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	result := "ok"
-	if e = f.Broker.Publish(c, r); e != nil {
-		result = "error"
-		f.Broker.Log.ErrorContext(ctx, "publish completion failed", "error", e, "trip_id", id)
-	}
-	f.Broker.Published.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result), attribute.String("event_type", "trip.completed")))
-	return t, nil
 }
 
 func (b *Broker) Close(ctx context.Context) error {
@@ -143,4 +136,12 @@ func (b *Broker) Close(ctx context.Context) error {
 	}
 	b.Client.Close()
 	return err
+}
+
+func retryable(err error) (bool, time.Duration) {
+	if errors.Is(err, context.Canceled) {
+		return false, -1
+	}
+	var netErr net.Error
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, kgo.ErrRecordTimeout) || kerr.IsRetriable(err) || errors.As(err, &netErr), -1
 }

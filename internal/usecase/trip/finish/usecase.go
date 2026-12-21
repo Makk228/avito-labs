@@ -17,6 +17,7 @@ type Dependencies struct {
 	Clock        clock
 	Logger       logger
 	Metrics      metrics
+	Events       eventRecorder
 }
 
 type Usecase struct {
@@ -25,6 +26,7 @@ type Usecase struct {
 	clock   clock
 	log     logger
 	metrics metrics
+	events  eventRecorder
 }
 
 func New(deps Dependencies) *Usecase {
@@ -34,6 +36,7 @@ func New(deps Dependencies) *Usecase {
 		clock:   deps.Clock,
 		log:     deps.Logger,
 		metrics: deps.Metrics,
+		events:  deps.Events,
 	}
 }
 
@@ -70,6 +73,12 @@ func (u *Usecase) Finish(ctx context.Context, id uuid.UUID) (model.Trip, error) 
 
 		if err := u.trips.AddStatusChange(txCtx, history); err != nil {
 			return fmt.Errorf("record completion: %w", err)
+		}
+
+		if u.events != nil {
+			if err := u.events.Enqueue(txCtx, updated.Trip); err != nil {
+				return fmt.Errorf("enqueue completion: %w", err)
+			}
 		}
 
 		result = updated.Trip

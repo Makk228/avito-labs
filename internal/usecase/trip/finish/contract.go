@@ -30,3 +30,7 @@ type logger interface {
 type clock interface {
 	Now() time.Time
 }
+
+type eventRecorder interface {
+	Enqueue(context.Context, model.Trip) error
+}

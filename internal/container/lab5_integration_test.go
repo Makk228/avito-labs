@@ -16,7 +16,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
+	"github.com/testcontainers/testcontainers-go"
+	pgcontainer "github.com/testcontainers/testcontainers-go/modules/postgres"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -35,14 +38,21 @@ func freeAddress(t *testing.T) string {
 	return addr
 }
 
-func TestLab4HTTPGRPCAndBrokerOutage(t *testing.T) {
-	const kafkaContainer = "codex-lab4-kafka-check"
-	dbURL, brokerAddr := os.Getenv("LAB4_TEST_DATABASE_URL"), os.Getenv("LAB4_TEST_BROKERS")
-	if dbURL == "" || brokerAddr == "" || os.Getenv("LAB4_TEST_KAFKA_CONTAINER") != kafkaContainer {
-		t.Skip("requires isolated lab4 test environment")
+func TestLab5HTTPGRPCAndBrokerOutage(t *testing.T) {
+	const kafkaContainer = "codex-lab5-kafka-check"
+	dbURL, brokerAddr := os.Getenv("LAB5_TEST_DATABASE_URL"), os.Getenv("LAB5_TEST_BROKERS")
+	if brokerAddr == "" || os.Getenv("LAB5_TEST_KAFKA_CONTAINER") != kafkaContainer {
+		t.Skip("requires isolated lab5 test environment")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
+	if dbURL == "" {
+		database, err := pgcontainer.Run(ctx, "postgres:17-alpine", pgcontainer.WithDatabase("lab5"), pgcontainer.WithUsername("lab5"), pgcontainer.WithPassword("lab5"), pgcontainer.BasicWaitStrategies())
+		require.NoError(t, err)
+		testcontainers.CleanupContainer(t, database)
+		dbURL, err = database.ConnectionString(ctx, "sslmode=disable")
+		require.NoError(t, err)
+	}
 	data, err := os.ReadFile("../../.env.example")
 	require.NoError(t, err)
 	for _, line := range strings.Split(string(data), "\n") {
@@ -126,6 +136,12 @@ func TestLab4HTTPGRPCAndBrokerOutage(t *testing.T) {
 	require.NoError(t, response.Body.Close())
 	require.Equal(t, http.StatusOK, response.StatusCode)
 	checkHTTP()
+	pool, err := pgxpool.New(ctx, dbURL)
+	require.NoError(t, err)
+	defer pool.Close()
+	var pending bool
+	require.NoError(t, pool.QueryRow(ctx, "SELECT published_at IS NULL FROM outbox_events WHERE aggregate_id=$1", trip.Id).Scan(&pending))
+	require.True(t, pending)
 	// Keep Kafka paused through shutdown: leaving the group must be bounded.
 	stop()
 	select {

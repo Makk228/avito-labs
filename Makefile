@@ -66,7 +66,7 @@ fmt:
 	golangci-lint fmt
 
 test-integration:
-	go test -race -tags=integration -count=2 ./...
+	go test -race -p=1 -tags=integration -count=2 ./...
 
 docker-build:
 	docker build -f deploy/Dockerfile -t $(IMAGE) .
